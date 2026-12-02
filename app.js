@@ -24,13 +24,13 @@ const THAILAND_BOUNDS = [
 const SAMPLE_PLOTS = [
   {
     name: "แปลงนาข้าวสาธิต (จ.นครสวรรค์ - ลุ่มน้ำเจ้าพระยา)",
-    lat: 15.7285,
-    lng: 100.1620,
+    lat: 15.7680,
+    lng: 100.0250,
     polygonCoords: [
-      [15.7298, 100.1605],
-      [15.7312, 100.1638],
-      [15.7275, 100.1652],
-      [15.7262, 100.1618]
+      [15.7695, 100.0235],
+      [15.7702, 100.0265],
+      [15.7668, 100.0270],
+      [15.7662, 100.0240]
     ]
   },
   {
@@ -56,14 +56,14 @@ const SAMPLE_PLOTS = [
     ]
   },
   {
-    name: "จุดทดสอบ: แม่น้ำ/แหล่งน้ำเปิด [ทดสอบระบบเตือน]",
-    lat: 13.7469,
-    lng: 100.4930,
+    name: "จุดทดสอบ: แม่น้ำเจ้าพระยา (แหล่งน้ำเปิด) [ทดสอบระบบเตือน]",
+    lat: 13.7455,
+    lng: 100.4900,
     polygonCoords: [
-      [13.7480, 100.4915],
-      [13.7485, 100.4945],
-      [13.7455, 100.4948],
-      [13.7450, 100.4920]
+      [13.7468, 100.4892],
+      [13.7468, 100.4908],
+      [13.7442, 100.4908],
+      [13.7442, 100.4892]
     ]
   }
 ];
@@ -398,7 +398,8 @@ async function analyzePlot(layer, customPlotName = null) {
   renderValidationLoading();
 
   // 4.1 ตรวจสอบความถูกต้องของพื้นที่ (Land Validation)
-  currentValidation = await SekModels.validateLandUse(centerLat, centerLng, sqMeters);
+  const plotBounds = typeof layer.getBounds === 'function' ? layer.getBounds() : null;
+  currentValidation = await SekModels.validateLandUse(centerLat, centerLng, sqMeters, plotBounds);
   renderValidationBanner(currentValidation);
 
   // 4.2 กรณีไม่ใช่แปลงนา (บ้านเรือนหรือแหล่งน้ำ)
@@ -442,10 +443,10 @@ async function analyzePlot(layer, customPlotName = null) {
 function renderValidationLoading() {
   const container = document.getElementById("validationBanner");
   if (!container) return;
-  container.className = "validation-banner loading";
+  container.className = "validation-card loading";
   container.innerHTML = `
     <div class="val-icon spin">🛰️</div>
-    <div class="val-info">
+    <div class="val-content">
       <h4>กำลังตรวจสอบโครงสร้างพื้นที่ด้วยดาวเทียม...</h4>
       <p>คัดกรองสิ่งปลูกสร้าง แหล่งน้ำ และยืนยันความถูกต้องของแปลงเกษตร</p>
     </div>
@@ -456,12 +457,12 @@ function renderValidationBanner(val) {
   const container = document.getElementById("validationBanner");
   if (!container) return;
 
-  container.className = `validation-banner ${val.severity}`;
+  container.className = `validation-card ${val.severity}`;
   const icon = val.severity === "success" ? "✅" : (val.landType === "water" ? "🌊" : "⚠️");
 
   container.innerHTML = `
     <div class="val-icon">${icon}</div>
-    <div class="val-info">
+    <div class="val-content">
       <h4>${val.title}</h4>
       <p>${val.message}</p>
       <div class="val-tag">${val.details}</div>
@@ -472,10 +473,19 @@ function renderValidationBanner(val) {
 function renderInvalidPlotState(val) {
   document.getElementById("kpiCarbonVal").innerText = "ระงับการคำนวณ";
   document.getElementById("kpiCarbonSub").innerText = "ไม่ใช่แปลงนาข้าว";
+  document.getElementById("kpiReducedVal").innerText = "--%";
+  document.getElementById("kpiReducedSub").innerText = "ระงับการคำนวณ";
   document.getElementById("kpiBenefitVal").innerText = "฿0";
   document.getElementById("kpiBenefitSub").innerText = val.title;
   document.getElementById("kpiStatusVal").innerText = val.title;
   document.getElementById("kpiStatusSub").innerText = "กรุณาวงเลือกเฉพาะพื้นที่ทำนา";
+
+  document.getElementById("totalWealthVal").innerText = "฿0";
+  document.getElementById("fuelSavingsVal").innerText = "+฿0";
+  document.getElementById("carbonCreditVal").innerText = "+฿0";
+  document.getElementById("ricePremiumVal").innerText = "+฿0";
+  document.getElementById("carbonCreditTonsText").innerText = "0 ตัน";
+  document.getElementById("yieldTonsText").innerText = "-- ตัน";
 
   document.getElementById("carbonBreakdownBox").innerHTML = `
     <div class="alert-box-danger">
@@ -507,13 +517,13 @@ function updateSummaryKPIs(carbon, finance) {
 function renderCarbonTab(carbon) {
   const container = document.getElementById("carbonBreakdownBox");
   container.innerHTML = `
-    <div class="carbon-hero-card ${isAwdActive ? 'green' : 'amber'}">
-      <div class="carbon-hero-top">
+    <div class="carbon-display-card ${isAwdActive ? 'green' : 'amber'}">
+      <div class="carbon-display-header">
         <div>
-          <span class="carbon-hero-label">การปล่อยก๊าซเรือนกระจกสะสม (IPCC Tier-2)</span>
-          <div class="carbon-hero-val">${carbon.co2EqTonTotal} <span style="font-size: 1.1rem; font-weight: 500;">ตัน CO₂-eq</span></div>
+          <span style="font-size: 0.78rem; color: #cbd5e1;">การปล่อยก๊าซเรือนกระจกสะสม (IPCC Tier-2)</span>
+          <div class="carbon-big-val">${carbon.co2EqTonTotal} <span style="font-size: 1rem; font-weight: 500;">ตัน CO₂-eq</span></div>
         </div>
-        <div class="carbon-reduction-badge ${isAwdActive ? 'active' : ''}">
+        <div class="carbon-badge ${isAwdActive ? '' : 'warn'}">
           ${isAwdActive ? `🌱 ลดได้ ${carbon.reductionPercent}%` : '⚠️ ปล่อยเต็มเกณฑ์'}
         </div>
       </div>
@@ -527,33 +537,33 @@ function renderCarbonTab(carbon) {
     </div>
 
     <!-- ตารางการจัดการน้ำแนะนำ (AWD Protocol) -->
-    <div class="luxury-box" style="margin-top: 14px;">
-      <div class="box-header">
+    <div class="info-section" style="margin-top: 10px;">
+      <div class="info-section-title">
         <span>💧 ตารางการจัดการน้ำแนะนำ (AWD Protocol)</span>
         <span class="status-pill green">มาตรฐานกรมการข้าว</span>
       </div>
       <div class="awd-schedule-list">
-        <div class="schedule-item">
-          <div class="schedule-badge">1 - 15 วัน</div>
-          <div class="schedule-text">
+        <div class="protocol-item">
+          <div class="protocol-badge">1 - 15 วัน</div>
+          <div class="protocol-text">
             <strong>ระยะปักดำ / หว่าน:</strong> ขังน้ำตื้น 3-5 ซม. เพื่อคุมวัชพืชและให้ต้นกล้าตั้งตัว
           </div>
         </div>
-        <div class="schedule-item highlight">
-          <div class="schedule-badge active">16 - 35 วัน</div>
-          <div class="schedule-text">
+        <div class="protocol-item highlight">
+          <div class="protocol-badge">16 - 35 วัน</div>
+          <div class="protocol-text">
             <strong>ระยะแตกกอ (เริ่มเปียกสลับแห้ง):</strong> ปล่อยน้ำแห้งจนผิวดินแตกระแหง 5-7 วัน รากจะหยั่งลึก ลดมีเทนทันที!
           </div>
         </div>
-        <div class="schedule-item">
-          <div class="schedule-badge">36 - 65 วัน</div>
-          <div class="schedule-text">
+        <div class="protocol-item">
+          <div class="protocol-badge">36 - 65 วัน</div>
+          <div class="protocol-text">
             <strong>ระยะตั้งท้อง:</strong> หล่อน้ำ 5-7 ซม. ห้ามขาดน้ำเด็ดขาดเพราะข้าวต้องการสร้างรวง
           </div>
         </div>
-        <div class="schedule-item">
-          <div class="schedule-badge">66 วัน - เกี่ยว</div>
-          <div class="schedule-text">
+        <div class="protocol-item">
+          <div class="protocol-badge">66 วัน - เกี่ยว</div>
+          <div class="protocol-text">
             <strong>ระยะน้ำนมถึงสุกแก่:</strong> ปล่อยน้ำแห้งสนิทก่อนเกี่ยว 10-15 วัน เพื่อให้ดินแน่นและเก็บเกี่ยวง่าย
           </div>
         </div>
@@ -578,11 +588,11 @@ function renderClimateTab(alerts) {
   container.innerHTML = "";
   alerts.forEach(item => {
     const card = document.createElement("div");
-    card.className = `alert-card-luxury ${item.level}`;
+    card.className = `climate-alert ${item.level}`;
     card.innerHTML = `
-      <div class="alert-title-lux">${item.title}</div>
-      <div class="alert-desc-lux">${item.desc}</div>
-      <div class="alert-action-lux">
+      <div class="alert-heading">${item.title}</div>
+      <div class="alert-body">${item.desc}</div>
+      <div class="alert-action">
         <span>💡 คำแนะนำ:</span> ${item.action}
       </div>
     `;
@@ -608,12 +618,12 @@ function renderWeatherForecastStrip(weather) {
     else if (maxT > 35) icon = "🔥";
 
     const item = document.createElement("div");
-    item.className = "weather-day-lux";
+    item.className = "weather-tile";
     item.innerHTML = `
-      <div class="w-date">${dayName}</div>
-      <div class="w-icon">${icon}</div>
-      <div class="w-temp">${maxT}° / <span style="opacity: 0.6;">${minT}°</span></div>
-      <div class="w-rain">${rain > 0 ? rain.toFixed(1) + ' mm' : 'ไม่มีฝน'}</div>
+      <div class="tile-date">${dayName}</div>
+      <div class="tile-icon">${icon}</div>
+      <div class="tile-temp">${maxT}° / <span style="opacity: 0.6;">${minT}°</span></div>
+      <div class="tile-rain">${rain > 0 ? rain.toFixed(1) + ' mm' : 'ไม่มีฝน'}</div>
     `;
     strip.appendChild(item);
   });

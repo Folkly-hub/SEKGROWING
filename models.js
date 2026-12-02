@@ -49,7 +49,87 @@ const SekModels = {
 
   // 1. ระบบตรวจสอบความถูกต้องของแปลงนา (Land Validation AI)
   // ตรวจจับว่า: เป็นบ้านเรือน / แม่น้ำ / นอกประเทศไทย / เล็กเกินไป หรือเป็นแปลงนาจริง
-  async validateLandUse(lat, lng, sqMeters) {
+  // ผสานการตรวจ 2 ชั้น: (ก) วิเคราะห์พิกเซลแผนที่จริงจาก OpenStreetMap Tile + (ข) OSM Nominatim jsonv2
+  async sampleOsmLandCover(lat, lng, bounds = null) {
+    try {
+      const z = 16;
+      const n = Math.pow(2, z);
+      const toTilePx = (la, ln) => {
+        const xEx = ((ln + 180) / 360) * n;
+        const rad = (la * Math.PI) / 180;
+        const yEx = ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n;
+        const tx = Math.floor(xEx);
+        const ty = Math.floor(yEx);
+        const px = Math.max(0, Math.min(255, Math.floor((xEx - tx) * 256)));
+        const py = Math.max(0, Math.min(255, Math.floor((yEx - ty) * 256)));
+        return { tx, ty, px, py };
+      };
+
+      const pts = [[lat, lng]];
+      if (bounds) {
+        const s = bounds.getSouth(), no = bounds.getNorth();
+        const w = bounds.getWest(), e = bounds.getEast();
+        for (const fy of [0.25, 0.5, 0.75]) {
+          for (const fx of [0.25, 0.5, 0.75]) {
+            pts.push([s + (no - s) * fy, w + (e - w) * fx]);
+          }
+        }
+      }
+
+      const tileCache = new Map();
+      const loadTileCtx = async (tx, ty) => {
+        const key = `${tx}_${ty}`;
+        if (tileCache.has(key)) return tileCache.get(key);
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        await new Promise((res, rej) => {
+          img.onload = res;
+          img.onerror = rej;
+          img.src = `https://tile.openstreetmap.org/${z}/${tx}/${ty}.png`;
+        });
+        const cv = document.createElement('canvas');
+        cv.width = 256;
+        cv.height = 256;
+        const ctx = cv.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0);
+        tileCache.set(key, ctx);
+        return ctx;
+      };
+
+      let water = 0, urban = 0, total = 0;
+      for (const [pLat, pLng] of pts) {
+        const { tx, ty, px, py } = toTilePx(pLat, pLng);
+        const ctx = await loadTileCtx(tx, ty);
+        for (const dy of [-10, 0, 10]) {
+          for (const dx of [-10, 0, 10]) {
+            const sx = Math.max(0, Math.min(255, px + dx));
+            const sy = Math.max(0, Math.min(255, py + dy));
+            const [r, g, b] = ctx.getImageData(sx, sy, 1, 1).data;
+            total++;
+            // OSM น้ำ (#aad3df)
+            if (b >= 195 && g >= 175 && r <= 190 && (b - r) >= 22) {
+              water++;
+            }
+            // OSM อาคาร/ชุมชนเมือง/ย่านการค้า/ถนนหนาแน่น
+            else if (
+              (Math.abs(r - 217) <= 14 && Math.abs(g - 208) <= 14 && Math.abs(b - 201) <= 14) ||
+              (Math.abs(r - 196) <= 14 && Math.abs(g - 182) <= 14 && Math.abs(b - 171) <= 14) ||
+              (Math.abs(r - 224) <= 8 && Math.abs(g - 223) <= 8 && Math.abs(b - 223) <= 8) ||
+              (r >= 230 && g <= 225 && b <= 225 && (r - g) >= 12)
+            ) {
+              urban++;
+            }
+          }
+        }
+      }
+      return total > 0 ? { waterRatio: water / total, urbanRatio: urban / total } : null;
+    } catch (e) {
+      console.warn('OSM tile pixel check skipped:', e);
+      return null;
+    }
+  },
+
+  async validateLandUse(lat, lng, sqMeters, bounds = null) {
     // 1.1 ตรวจสอบขอบเขตประเทศไทย (Thailand Bounding Box)
     if (lat < 5.6 || lat > 20.5 || lng < 97.3 || lng > 105.7) {
       return {
@@ -74,55 +154,76 @@ const SekModels = {
       };
     }
 
-    // 1.3 ดึงข้อมูลประเภทที่ดินจาก OpenStreetMap Reverse Geocoding
-    try {
-      const url = `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=json&zoom=18&addressdetails=1`;
-      const res = await fetch(url, { headers: { 'Accept': 'application/json' } });
-      if (res.ok) {
-        const data = await res.json();
-        const category = (data.category || '').toLowerCase();
-        const type = (data.type || '').toLowerCase();
-        const address = data.address || {};
-        const displayName = (data.display_name || '').toLowerCase();
-
-        // ตรวจจับแหล่งน้ำ (Water Detection)
-        const isWater = 
-          category === 'natural' && ['water', 'bay', 'strait'].includes(type) ||
-          category === 'waterway' ||
-          ['river', 'canal', 'stream', 'reservoir', 'lake'].includes(type) ||
-          displayName.includes('แม่น้ำ') || displayName.includes('คลอง') || displayName.includes('อ่างเก็บน้ำ') || displayName.includes('เขื่อน');
-
-        if (isWater) {
-          return {
-            isValidRiceField: false,
-            landType: "water",
-            title: "🌊 ตรวจพบแหล่งน้ำธรรมชาติ (ไม่ใช่แปลงนา)",
-            message: "พื้นที่นี้เป็นแม่น้ำ คลอง บึง หรืออ่างเก็บน้ำ ไม่สามารถคำนวณคาร์บอนข้าวได้",
-            severity: "danger",
-            details: `ตรวจพบ: ${data.name || 'ผิวน้ำ/แม่น้ำธรรมชาติ'}`
-          };
+    // 1.3 ตรวจสอบร่วมกัน: พิกเซลแผนที่ OSM จริง + OpenStreetMap Nominatim jsonv2
+    const [pixelStats, nomData] = await Promise.all([
+      typeof document !== 'undefined' ? this.sampleOsmLandCover(lat, lng, bounds) : Promise.resolve(null),
+      (async () => {
+        try {
+          const url = `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=jsonv2&zoom=18&addressdetails=1&accept-language=th`;
+          const res = await fetch(url, { headers: { 'Accept': 'application/json' } });
+          if (res.ok) return await res.json();
+        } catch (err) {
+          console.warn("Geocoding validation network warning:", err);
         }
+        return null;
+      })()
+    ]);
 
-        // ตรวจจับสิ่งปลูกสร้าง/บ้านเรือน/เขตเมือง (Settlement Detection)
-        const isSettlement = 
-          category === 'building' ||
-          ['house', 'residential', 'apartments', 'commercial', 'industrial', 'school', 'hospital'].includes(type) ||
-          address.city === 'กรุงเทพมหานคร' && !displayName.includes('หนองจอก') && !displayName.includes('คลองสามวา') ||
-          displayName.includes('หมู่บ้าน') || displayName.includes('คอนโด') || displayName.includes('ห้าง');
+    const category = (nomData?.category || '').toLowerCase();
+    const type = (nomData?.type || '').toLowerCase();
+    const addresstype = (nomData?.addresstype || '').toLowerCase();
+    const address = nomData?.address || {};
+    const displayName = (nomData?.display_name || '').toLowerCase();
+    const cityName = (address.city || address.town || '').toLowerCase();
 
-        if (isSettlement && !displayName.includes('เกษตร') && !displayName.includes('ไร่') && !displayName.includes('นา')) {
-          return {
-            isValidRiceField: false,
-            landType: "settlement",
-            title: "🏠 ตรวจพบสิ่งปลูกสร้าง/บ้านเรือน (ไม่ใช่แปลงนา)",
-            message: "พื้นที่นี้เป็นอาคาร สิ่งปลูกสร้าง หรือเขตชุมชนหนาแน่น ระบบระงับการคำนวณคาร์บอน",
-            severity: "danger",
-            details: `ตรวจพบ: ${data.name || 'อาคาร/ชุมชนพักอาศัย'}`
-          };
-        }
-      }
-    } catch (err) {
-      console.warn("Geocoding validation network warning:", err);
+    const isExplicitFarmland =
+      category === 'landuse' && ['farmland', 'farm', 'orchard', 'meadow', 'paddy', 'rice', 'greenfield'].includes(type);
+
+    // ตรวจจับแหล่งน้ำ (พิกเซลน้ำ >= 28% หรือ Tag แหล่งน้ำ)
+    const isWaterTag =
+      category === 'waterway' ||
+      (category === 'natural' && ['water', 'bay', 'strait', 'wetland'].includes(type)) ||
+      (category === 'landuse' && ['reservoir', 'basin', 'aquaculture'].includes(type)) ||
+      ['river', 'canal', 'stream', 'reservoir', 'lake', 'pond', 'riverbank'].includes(type);
+
+    if ((pixelStats && pixelStats.waterRatio >= 0.28) || isWaterTag) {
+      return {
+        isValidRiceField: false,
+        landType: "water",
+        title: "🌊 ตรวจพบแหล่งน้ำธรรมชาติ (ไม่ใช่แปลงนา)",
+        message: "พื้นที่นี้เป็นแม่น้ำ คลอง บึง หรืออ่างเก็บน้ำ ไม่สามารถคำนวณคาร์บอนข้าวได้",
+        severity: "danger",
+        details: `ตรวจพบ: ${nomData?.name || (pixelStats && pixelStats.waterRatio >= 0.28 ? `ผิวน้ำครอบคลุม ${Math.round(pixelStats.waterRatio * 100)}% ของพื้นที่` : 'ผิวน้ำ/แม่น้ำ')}`
+      };
+    }
+
+    // ตรวจจับสิ่งปลูกสร้าง/เขตชุมชนเมือง (ไม่รวม highway=residential ถนนชนบท)
+    const isOuterBangkokAgri =
+      displayName.includes('หนองจอก') || displayName.includes('คลองสามวา') || displayName.includes('มีนบุรี');
+    const isBangkokCore =
+      (cityName.includes('กรุงเทพ') || cityName.includes('bangkok')) && !isOuterBangkokAgri;
+
+    const isUrbanTag =
+      ['building', 'amenity', 'shop', 'office', 'tourism', 'historic', 'leisure', 'aeroway', 'railway'].includes(category) ||
+      (category === 'landuse' && ['residential', 'commercial', 'industrial', 'retail', 'institutional', 'construction'].includes(type)) ||
+      ['house', 'apartments', 'commercial', 'industrial', 'retail', 'school', 'hospital', 'university', 'temple', 'hotel', 'mall', 'supermarket', 'information', 'map'].includes(type) ||
+      ['building', 'amenity', 'shop', 'tourism', 'information'].includes(addresstype) ||
+      isBangkokCore;
+
+    const isUrbanPixels = pixelStats && pixelStats.urbanRatio >= 0.22;
+
+    if (!isExplicitFarmland && (isUrbanPixels || isUrbanTag)) {
+      const reason = isUrbanPixels
+        ? `สิ่งปลูกสร้าง/เขตเมือง (${Math.round(pixelStats.urbanRatio * 100)}% ของพื้นที่)`
+        : (nomData?.name || (isBangkokCore ? 'เขตเมืองชั้นใน กรุงเทพมหานคร' : 'อาคาร/ชุมชนพักอาศัย'));
+      return {
+        isValidRiceField: false,
+        landType: "settlement",
+        title: "🏠 ตรวจพบสิ่งปลูกสร้าง/บ้านเรือน (ไม่ใช่แปลงนา)",
+        message: "พื้นที่นี้เป็นอาคาร สิ่งปลูกสร้าง หรือเขตชุมชนหนาแน่น ระบบระงับการคำนวณคาร์บอน",
+        severity: "danger",
+        details: `ตรวจพบ: ${reason}`
+      };
     }
 
     // 1.4 ผ่านการตรวจสอบ: เป็นพื้นที่เกษตรกรรมนาข้าว
